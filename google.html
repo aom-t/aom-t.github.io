@@ -1,0 +1,70 @@
+<!DOCTYPE html><html lang="th"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="robots" content="noindex"><title>Aom-T · เปิดเข้าสู่ระบบด้วย Google</title>
+<style>body{font-family:system-ui,sans-serif;background:#0f1412;color:#eee;margin:0;padding:18px;line-height:1.6;max-width:720px}h1{font-size:20px}h2{font-size:17px;margin:22px 0 6px;color:#86efac}.b{display:block;width:100%;padding:14px;border:0;border-radius:14px;background:#22c55e;color:#04130a;font-size:16px;font-weight:700;margin:8px 0}
+a{color:#86efac}.n{background:#1b211e;border-radius:12px;padding:10px 14px;font-size:14px}ol{padding-left:20px}li{margin:6px 0}code{background:#26302b;padding:2px 6px;border-radius:6px;color:#bbf7d0;word-break:break-all}
+textarea{width:100%;box-sizing:border-box;height:140px;background:#1b211e;color:#9fb;border:1px solid #333;border-radius:12px;font-size:11px}.m{color:#22c55e;font-weight:700}</style></head><body>
+<h1>เปิด "เข้าสู่ระบบด้วย Google" ให้ Aom-T</h1>
+<p class="n">ทำครั้งเดียว ประมาณ 10 นาที ทำเสร็จแล้วปุ่ม Google จะขึ้นในแอปเอง ไม่ต้องอัปเดตแอป · ห้ามส่ง Client Secret ให้ใคร (รวมถึงในแชท)</p>
+<h2>ขั้นที่ 1 · Google Cloud</h2>
+<ol>
+<li>เปิด <a href="https://console.cloud.google.com/projectcreate" target="_blank">console.cloud.google.com</a> → สร้างโปรเจกต์ชื่อ <code>Aom-T</code></li>
+<li>ไปที่ <a href="https://console.cloud.google.com/auth/branding" target="_blank">Google Auth Platform → Branding</a> → กด Get started → App name <code>Aom-T</code> · อีเมลของคุณ · Audience: <b>External</b> → Create</li>
+<li>ไปที่ <a href="https://console.cloud.google.com/auth/audience" target="_blank">Audience</a> → กด <b>Publish app</b> (ให้ทุกคนเข้าได้ ไม่ใช่แค่ผู้ทดสอบ)</li>
+<li>ไปที่ <a href="https://console.cloud.google.com/auth/clients" target="_blank">Clients</a> → Create client → ประเภท <b>Web application</b> ชื่อ <code>Aom-T web</code>
+ <br>• Authorized JavaScript origins: <code>https://aom-t.github.io</code>
+ <br>• Authorized redirect URIs: <code>https://sdqmyznoquyfmbgalpni.supabase.co/auth/v1/callback</code>
+ <br>→ Create แล้วคัดลอก <b>Client ID</b> กับ <b>Client secret</b></li>
+</ol>
+<h2>ขั้นที่ 2 · Supabase</h2>
+<ol>
+<li>เปิด <a href="https://supabase.com/dashboard/project/sdqmyznoquyfmbgalpni/auth/providers" target="_blank">Authentication → Sign In / Providers</a> → Google → เปิดสวิตช์ → วาง Client ID และ Client Secret → Save</li>
+<li>เปิด <a href="https://supabase.com/dashboard/project/sdqmyznoquyfmbgalpni/auth/url-configuration" target="_blank">Authentication → URL Configuration</a>
+ <br>• Site URL: <code>https://aom-t.github.io</code>
+ <br>• Redirect URLs กด Add URL: <code>https://aom-t.github.io/</code> → Save</li>
+</ol>
+<h2>ขั้นที่ 3 · คำสั่ง SQL (ไม่แตะรหัสผู้พัฒนาเดิม)</h2>
+<button class="b" id="c">คัดลอกคำสั่ง</button><p class="m" id="m"></p>
+<p class="n">เปิด <a href="https://supabase.com/dashboard/project/sdqmyznoquyfmbgalpni/sql/new" target="_blank">SQL Editor → New query</a> → วาง → กด Run (ขึ้น Success ก็เสร็จ)</p>
+<textarea id="s" readonly>-- Aom-T: sign in with Google (run once in Supabase &gt; SQL Editor; safe to run again).
+-- It does not touch your developer code or anything else.
+-- One row per Google account: which Aom-T account it opens. The row is locked with the
+-- person&#x27;s own 6-digit PIN inside the app, so the row alone cannot open their money data.
+create table if not exists public.aomt_glink (
+  uid uuid primary key,
+  email text,
+  data jsonb not null,
+  updated_at timestamptz not null default now()
+);
+alter table public.aomt_glink enable row level security;
+revoke all on public.aomt_glink from anon, authenticated;
+
+-- read my own link (only with a signed-in Google session)
+create or replace function public.aomt_glink_get()
+returns jsonb language plpgsql stable security definer set search_path = public as $$
+begin
+  if auth.uid() is null then raise exception &#x27;not signed in&#x27; using errcode = &#x27;42501&#x27;; end if;
+  return (select data from aomt_glink where uid = auth.uid());
+end $$;
+
+-- save my link, or remove it with null
+create or replace function public.aomt_glink_set(p_data jsonb)
+returns void language plpgsql security definer set search_path = public as $$
+begin
+  if auth.uid() is null then raise exception &#x27;not signed in&#x27; using errcode = &#x27;42501&#x27;; end if;
+  if p_data is null then delete from aomt_glink where uid = auth.uid(); return; end if;
+  if jsonb_typeof(p_data) &lt;&gt; &#x27;object&#x27; or pg_column_size(p_data) &gt; 4000 then
+    raise exception &#x27;bad data&#x27; using errcode = &#x27;22023&#x27;;
+  end if;
+  insert into aomt_glink(uid, email, data, updated_at) values (auth.uid(), auth.jwt() -&gt;&gt; &#x27;email&#x27;, p_data, now())
+  on conflict (uid) do update set email = excluded.email, data = excluded.data, updated_at = now();
+end $$;
+
+revoke all on function public.aomt_glink_get() from public;
+revoke all on function public.aomt_glink_set(jsonb) from public;
+grant execute on function public.aomt_glink_get() to authenticated;
+grant execute on function public.aomt_glink_set(jsonb) to authenticated;
+</textarea>
+<h2>ลองใช้</h2>
+<p class="n">เปิด <a href="https://aom-t.github.io/">aom-t.github.io</a> ใน Chrome หรือ Safari → จะเห็นปุ่ม "เข้าสู่ระบบด้วย Google" → กด → ครั้งแรกเข้าด้วยชื่อผู้ใช้ 1 ครั้งแล้วตั้ง PIN 6 หลัก → ครั้งต่อไปกด Google + PIN ได้ทุกเครื่อง</p>
+<script>document.getElementById("c").onclick=async()=>{const t=document.getElementById("s").value,m=document.getElementById("m");
+try{await navigator.clipboard.writeText(t);m.textContent="คัดลอกแล้ว ✓";}catch(e){const a=document.getElementById("s");a.focus();a.select();document.execCommand("copy");m.textContent="คัดลอกแล้ว ✓";}};</script>
+</body></html>
