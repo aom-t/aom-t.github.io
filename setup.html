@@ -1,0 +1,169 @@
+<!DOCTYPE html><html lang="th"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="robots" content="noindex"><title>Aom T · ตั้งค่า Supabase</title>
+<style>body{font-family:system-ui,sans-serif;background:#0f1412;color:#eee;margin:0;padding:18px;line-height:1.6}h1{font-size:20px}.b{display:block;width:100%;padding:16px;border:0;border-radius:14px;background:#22c55e;color:#04130a;font-size:18px;font-weight:700;margin:10px 0}
+input{width:100%;box-sizing:border-box;padding:14px;border-radius:12px;border:1px solid #444;background:#1b211e;color:#fff;font-size:17px}textarea{width:100%;box-sizing:border-box;height:180px;background:#1b211e;color:#9fb;border:1px solid #333;border-radius:12px;font-size:11px}
+.n{background:#1b211e;border-radius:12px;padding:10px 14px;font-size:14px}#m{color:#22c55e;font-weight:700}</style></head><body>
+<h1>ตั้งค่าบัญชีออนไลน์ Aom T</h1>
+<p class="n">1) ตั้งรหัสผู้พัฒนาของคุณ (อย่างน้อย 8 ตัว จำไว้ ใช้เปิดแดชบอร์ด) — รหัสอยู่ในเครื่องนี้เท่านั้น ไม่ถูกส่งไปไหน</p>
+<input id="k" placeholder="เช่น aomt-dev-2026" autocomplete="off">
+<button class="b" id="c">2) คัดลอกคำสั่งทั้งหมด</button><p id="m"></p>
+<p class="n">3) กลับไปที่ Supabase → เปิดโปรเจกต์ Aom-T → SQL Editor → New query → วาง → กด Run</p>
+<textarea id="s" readonly>-- Aom T website (https://aom-t.github.io): online accounts + anonymous usage stats
+-- Paste ALL of this into Supabase &gt; SQL Editor &gt; New query, change the developer code on the last line, then Run.
+-- Safe to run again later (it only adds what is missing and updates the functions).
+
+create table if not exists public.aomt_stats (
+  id text primary key,
+  data jsonb not null,
+  updated_at timestamptz not null default now()
+);
+alter table public.aomt_stats enable row level security;   -- no policies: nobody can read or write the table directly
+
+create table if not exists public.aomt_dev (k text not null);
+alter table public.aomt_dev enable row level security;
+
+-- the app sends (or removes) one anonymous row per account
+create or replace function public.aomt_ping(p_id text, p_data jsonb)
+returns void language plpgsql security definer set search_path = public as $$
+begin
+  if p_id is null or p_id !~ &#x27;^[0-9a-f]{16}$&#x27; then return; end if;
+  if p_data is null then delete from aomt_stats where id = p_id; return; end if;
+  if jsonb_typeof(p_data) &lt;&gt; &#x27;object&#x27; or pg_column_size(p_data) &gt; 3000 then return; end if;
+  insert into aomt_stats(id, data, updated_at) values (p_id, p_data, now())
+  on conflict (id) do update set data = excluded.data, updated_at = now();
+end $$;
+
+-- the developer dashboard reads everything, only with the developer code
+create or replace function public.aomt_stats_read(p_key text)
+returns setof jsonb language plpgsql security definer set search_path = public as $$
+begin
+  if p_key is null or length(p_key) &lt; 8 or not exists (select 1 from aomt_dev where k = p_key) then
+    raise exception &#x27;wrong code&#x27; using errcode = &#x27;42501&#x27;;
+  end if;
+  return query select data from aomt_stats order by updated_at desc limit 20000;
+end $$;
+
+revoke all on function public.aomt_ping(text, jsonb) from public;
+revoke all on function public.aomt_stats_read(text) from public;
+grant execute on function public.aomt_ping(text, jsonb) to anon, authenticated;
+grant execute on function public.aomt_stats_read(text) to anon, authenticated;
+
+
+-- ================== ONLINE ACCOUNTS ==================
+-- Each account&#x27;s data is locked in the browser with the owner&#x27;s password (AES-GCM) before it is sent,
+-- so this table only ever holds locked boxes. Writing needs the account&#x27;s write secret, which is
+-- itself inside the locked box: nobody else can change or delete someone&#x27;s data.
+create table if not exists public.aomt_docs (
+  path text primary key,
+  coll text not null,
+  acc text not null,
+  data jsonb not null,
+  updated_at timestamptz not null default now()
+);
+create index if not exists aomt_docs_coll_acc on public.aomt_docs (coll, acc);
+alter table public.aomt_docs enable row level security;   -- no policies: only the functions below can touch it
+
+create table if not exists public.aomt_owner (
+  acc text primary key,
+  wh text not null,                       -- sha256 of the write secret
+  created_at timestamptz not null default now()
+);
+alter table public.aomt_owner enable row level security;
+
+-- path -&gt; (collection, account): accounts/&lt;acc&gt;, v/&lt;acc&gt;-&lt;key&gt;, lb/&lt;acc&gt;
+create or replace function public.aomt_doc_split(p_path text, out coll text, out acc text)
+language plpgsql immutable set search_path = public as $$
+begin
+  if p_path ~ &#x27;^accounts/a[0-9a-f]{30}$&#x27; then coll := &#x27;accounts&#x27;; acc := substr(p_path, 10);
+  elsif p_path ~ &#x27;^v/a[0-9a-f]{30}-[A-Za-z0-9_-]{1,40}$&#x27; then coll := &#x27;v&#x27;; acc := substr(p_path, 3, 31);
+  elsif p_path ~ &#x27;^lb/a[0-9a-f]{30}$&#x27; then coll := &#x27;lb&#x27;; acc := substr(p_path, 4);
+  else raise exception &#x27;bad path&#x27; using errcode = &#x27;22023&#x27;;
+  end if;
+end $$;
+
+create or replace function public.aomt_doc_get(p_path text)
+returns jsonb language plpgsql stable security definer set search_path = public as $$
+declare r jsonb;
+begin
+  perform public.aomt_doc_split(p_path);
+  select data into r from aomt_docs where path = p_path;
+  return r;
+end $$;
+
+create or replace function public.aomt_doc_set(p_path text, p_data jsonb, p_secret text)
+returns void language plpgsql security definer set search_path = public as $$
+declare s record; h text; o text;
+begin
+  select * into s from public.aomt_doc_split(p_path);
+  if p_data is null or jsonb_typeof(p_data) &lt;&gt; &#x27;object&#x27; or pg_column_size(p_data) &gt; 600000 then
+    raise exception &#x27;bad data&#x27; using errcode = &#x27;22023&#x27;;
+  end if;
+  if p_secret is null or length(p_secret) &lt; 32 then raise exception &#x27;no secret&#x27; using errcode = &#x27;42501&#x27;; end if;
+  h := encode(sha256(convert_to(p_secret, &#x27;UTF8&#x27;)), &#x27;hex&#x27;);
+  select wh into o from aomt_owner where acc = s.acc;
+  if o is null then
+    if s.coll &lt;&gt; &#x27;accounts&#x27; then raise exception &#x27;no account&#x27; using errcode = &#x27;42501&#x27;; end if;
+    insert into aomt_owner(acc, wh) values (s.acc, h) on conflict (acc) do nothing;
+    select wh into o from aomt_owner where acc = s.acc;
+  end if;
+  if o &lt;&gt; h then raise exception &#x27;not yours&#x27; using errcode = &#x27;42501&#x27;; end if;
+  insert into aomt_docs(path, coll, acc, data, updated_at) values (p_path, s.coll, s.acc, p_data, now())
+  on conflict (path) do update set data = excluded.data, updated_at = now();
+end $$;
+
+create or replace function public.aomt_doc_del(p_path text, p_secret text)
+returns void language plpgsql security definer set search_path = public as $$
+declare s record; o text;
+begin
+  select * into s from public.aomt_doc_split(p_path);
+  select wh into o from aomt_owner where acc = s.acc;
+  if o is null or p_secret is null or o &lt;&gt; encode(sha256(convert_to(p_secret, &#x27;UTF8&#x27;)), &#x27;hex&#x27;) then
+    raise exception &#x27;not yours&#x27; using errcode = &#x27;42501&#x27;;
+  end if;
+  if s.coll = &#x27;accounts&#x27; then   -- deleting the account removes everything of it and frees the name
+    delete from aomt_docs where acc = s.acc; delete from aomt_owner where acc = s.acc;
+  else delete from aomt_docs where path = p_path; end if;
+end $$;
+
+-- the list of one account&#x27;s locked boxes, or the whole leaderboard
+create or replace function public.aomt_doc_list(p_coll text, p_acc text)
+returns table(path text, data jsonb) language plpgsql stable security definer set search_path = public as $$
+begin
+  if p_coll = &#x27;v&#x27; and p_acc ~ &#x27;^a[0-9a-f]{30}$&#x27; then
+    return query select d.path, d.data from aomt_docs d where d.coll = &#x27;v&#x27; and d.acc = p_acc;
+  elsif p_coll = &#x27;lb&#x27; then
+    return query select d.path, d.data from aomt_docs d where d.coll = &#x27;lb&#x27; order by d.updated_at desc limit 2000;
+  else raise exception &#x27;not allowed&#x27; using errcode = &#x27;42501&#x27;;
+  end if;
+end $$;
+
+revoke all on function public.aomt_doc_split(text) from public;
+revoke all on function public.aomt_doc_get(text) from public;
+revoke all on function public.aomt_doc_set(text, jsonb, text) from public;
+revoke all on function public.aomt_doc_del(text, text) from public;
+revoke all on function public.aomt_doc_list(text, text) from public;
+grant execute on function public.aomt_doc_get(text) to anon, authenticated;
+grant execute on function public.aomt_doc_set(text, jsonb, text) to anon, authenticated;
+grant execute on function public.aomt_doc_del(text, text) to anon, authenticated;
+grant execute on function public.aomt_doc_list(text, text) to anon, authenticated;
+
+-- the developer dashboard also counts how many online accounts exist
+create or replace function public.aomt_accounts_count(p_key text)
+returns bigint language plpgsql stable security definer set search_path = public as $$
+begin
+  if p_key is null or length(p_key) &lt; 8 or not exists (select 1 from aomt_dev where k = p_key) then
+    raise exception &#x27;wrong code&#x27; using errcode = &#x27;42501&#x27;;
+  end if;
+  return (select count(*) from aomt_owner);
+end $$;
+revoke all on function public.aomt_accounts_count(text) from public;
+grant execute on function public.aomt_accounts_count(text) to anon, authenticated;
+
+-- your developer code (at least 8 characters, keep it secret). Change it before running:
+delete from public.aomt_dev;
+insert into public.aomt_dev(k) values (&#x27;CHANGE-ME-to-your-own-code&#x27;);
+</textarea>
+<script>const S=document.getElementById("s").value;
+document.getElementById("c").onclick=async()=>{const k=document.getElementById("k").value.trim(),m=document.getElementById("m");
+if(k.length<8||/'/.test(k)){m.textContent="ใส่รหัสอย่างน้อย 8 ตัว (ห้ามมีเครื่องหมาย ')";return;}
+const t=S.replace("CHANGE-ME-to-your-own-code",k);document.getElementById("s").value=t;
+try{await navigator.clipboard.writeText(t);m.textContent="คัดลอกแล้ว ✓ ไปวางใน Supabase ได้เลย";}catch(e){const a=document.getElementById("s");a.focus();a.select();document.execCommand("copy");m.textContent="คัดลอกแล้ว ✓ (ถ้าวางไม่ได้ กดค้างที่กล่องด้านล่างแล้วเลือกคัดลอกทั้งหมด)";}};</script></body></html>
